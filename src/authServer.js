@@ -1,6 +1,29 @@
 const crypto = require('crypto');
+const { Readable } = require('stream');
 const express = require('express');
 const storage = require('./storage');
+
+function signDownloadTicket(key, discordId, expMs, secret) {
+    const k = storage.normalizeKey(key);
+    const d = String(discordId || '').trim();
+    const payload = `DL|${k}|${d}|${expMs}`;
+    const sig = crypto.createHmac('sha256', secret || 'fallback').update(payload, 'utf8').digest('hex');
+    return `${expMs}.${sig}`;
+}
+
+function verifyDownloadTicket(key, discordId, ticket, secret) {
+    if (!ticket || typeof ticket !== 'string') return false;
+    const dot = ticket.indexOf('.');
+    if (dot <= 0) return false;
+    const expStr = ticket.slice(0, dot);
+    const gotHex = ticket.slice(dot + 1);
+    const expMs = Number(expStr);
+    if (!Number.isFinite(expMs) || Date.now() > expMs) return false;
+    const expected = signDownloadTicket(key, discordId, expMs, secret);
+    const expHex = expected.slice(expected.indexOf('.') + 1);
+    if (gotHex.length !== expHex.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(gotHex, 'utf8'), Buffer.from(expHex, 'utf8'));
+}
 
 function signVerificationResponse(fields, secret) {
     if (!secret) return '';
@@ -60,6 +83,7 @@ function createAuthApp(options = {}) {
     app.post('/api/precheck', async (req, res) => {
         try {
             const key = storage.normalizeKey(req.body && req.body.key);
+            const reqDiscordId = String((req.body && req.body.discordId) || '').trim();
             if (!key || key.length < 6) {
                 return res.status(400).json({ ok: false, code: 'INVALID_FORMAT', message: 'Gecerli bir lisans anahtari gir.' });
             }
@@ -84,9 +108,81 @@ function createAuthApp(options = {}) {
             if (record.expiresAt !== null && Date.now() > record.expiresAt) {
                 return res.status(403).json({ ok: false, code: 'EXPIRED', message: 'Lisans sureniz dolmustur.' });
             }
-            return res.json({ ok: true, code: 'OK', tier: record.tier, discordId: record.discordId || '' });
+            if (record.discordId && reqDiscordId !== record.discordId) {
+                return res.status(403).json({
+                    ok: false,
+                    code: 'DISCORD_MISMATCH',
+                    message: 'Keyinize kayitli Discord hesabina giris yapiniz!'
+                });
+            }
+            const downloadTicket = signDownloadTicket(record.key, record.discordId || '', Date.now() + 180000, getSecret());
+            return res.json({
+                ok: true,
+                code: 'OK',
+                tier: record.tier,
+                discordId: record.discordId || '',
+                downloadTicket
+            });
         } catch (err) {
             return res.status(500).json({ ok: false, code: 'SERVER_ERROR', message: 'Sunucu hatasi.' });
+        }
+    });
+
+    app.post('/api/payload', async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            const ticket = String((req.body && req.body.ticket) || '');
+            const reqDiscordId = String((req.body && req.body.discordId) || '').trim();
+            if (!key || !ticket) {
+                return res.status(403).json({ ok: false, code: 'FORBIDDEN', message: 'Lisans anahtari gerekli.' });
+            }
+            const record = await storage.getLicense(key);
+            if (!record || record.banned || record.frozen || (record.expiresAt !== null && Date.now() > record.expiresAt)) {
+                return res.status(403).json({ ok: false, code: 'INVALID_KEY', message: 'Lisans gecersiz veya suresi dolmus.' });
+            }
+            const maint = await storage.getSetting('maintenance_mode', '0');
+            if (maint === '1') {
+                const tierLow = String(record.tier || '').toLowerCase();
+                if (tierLow !== 'admin' && tierLow !== 'staff' && tierLow !== 'owner') {
+                    return res.status(503).json({ ok: false, code: 'MAINTENANCE', message: 'Bakim modu aktif.' });
+                }
+            }
+            if (record.discordId && reqDiscordId !== record.discordId) {
+                return res.status(403).json({ ok: false, code: 'DISCORD_MISMATCH', message: 'Keyinize kayitli Discord hesabina giris yapiniz!' });
+            }
+            if (!verifyDownloadTicket(record.key, record.discordId || '', ticket, getSecret())) {
+                return res.status(403).json({ ok: false, code: 'INVALID_TICKET', message: 'Indirme bileti gecersiz veya suresi doldu.' });
+            }
+
+            const assetApiUrl = (process.env.PAYLOAD_ASSET_API_URL || '').trim();
+            const ghToken = (process.env.GITHUB_PAYLOAD_TOKEN || '').trim();
+            if (!assetApiUrl || !ghToken) {
+                return res.status(503).json({ ok: false, code: 'NO_PAYLOAD_CONFIG', message: 'Sunucu paket ayari eksik.' });
+            }
+
+            const ghResp = await fetch(assetApiUrl, {
+                headers: {
+                    'Authorization': `token ${ghToken}`,
+                    'Accept': 'application/octet-stream',
+                    'User-Agent': 'hotclient-license-server'
+                }
+            });
+            if (!ghResp.ok || !ghResp.body) {
+                return res.status(502).json({ ok: false, code: 'UPSTREAM_ERROR', message: 'Paket cekilemedi.' });
+            }
+
+            res.status(200);
+            res.setHeader('Content-Type', 'application/zip');
+            res.setHeader('Content-Disposition', 'attachment; filename="HotClient-payload.zip"');
+            const clen = ghResp.headers.get('content-length');
+            if (clen) res.setHeader('Content-Length', clen);
+
+            Readable.fromWeb(ghResp.body).pipe(res);
+        } catch (err) {
+            console.error('[AuthServer] /api/payload hata:', err);
+            if (!res.headersSent) {
+                return res.status(500).json({ ok: false, code: 'SERVER_ERROR', message: 'Indirme hatasi.' });
+            }
         }
     });
 
