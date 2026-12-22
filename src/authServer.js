@@ -452,7 +452,8 @@ function createAuthApp(options = {}) {
                 clientVersion
             });
 
-            if (sess && Number(sess.kick_requested)) {
+            const kicked = Boolean(sess && (sess.kick_requested === true || sess.kick_requested === 'true' || sess.kick_requested === 't' || Number(sess.kick_requested) === 1));
+            if (kicked) {
                 await storage.clearSessionKick(record.key);
                 return res.status(403).json({
                     ok: false,

@@ -515,10 +515,10 @@ async function requestSessionKick(key, reason) {
 async function clearSessionKick(key) {
     const k = normalizeKey(key);
     if (pgPool) {
-        await pgPool.query("UPDATE active_sessions SET kick_requested = FALSE, kick_reason = '' WHERE license_key = $1", [k]);
+        await pgPool.query("UPDATE active_sessions SET kick_requested = FALSE, kick_reason = '', last_heartbeat = 0 WHERE license_key = $1", [k]);
         return;
     }
-    sqliteDb.run("UPDATE active_sessions SET kick_requested = 0, kick_reason = '' WHERE license_key = ?", [k]);
+    sqliteDb.run("UPDATE active_sessions SET kick_requested = 0, kick_reason = '', last_heartbeat = 0 WHERE license_key = ?", [k]);
     await flushSqlite();
 }
 
