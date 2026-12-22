@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: tenacity-license-bot
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: DISCORD_CLIENT_ID
+        sync: false
+      - key: DISCORD_GUILD_ID
+        sync: false
+      - key: ADMIN_ROLE_ID
+        sync: false
+      - key: OWNER_IDS
+        sync: false
+      - key: RESPONSE_SIGNING_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
