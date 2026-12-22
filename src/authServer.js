@@ -10,6 +10,7 @@ function signVerificationResponse(fields, secret) {
         fields.hwid || '',
         fields.tier || '',
         fields.expiresAt !== null && fields.expiresAt !== undefined ? String(fields.expiresAt) : 'LIFETIME',
+        fields.discordId || '',
         fields.nonce || '',
         String(fields.timestamp || 0)
     ].join('|');
@@ -41,7 +42,7 @@ function createAuthApp(options = {}) {
     app.get('/', (_req, res) => {
         res.json({
             ok: true,
-            service: 'tenacity-license-server',
+            service: 'hotclient-license-server',
             db: storage.getStorageMode(),
             uptimeSec: Math.floor(process.uptime())
         });
@@ -50,10 +51,43 @@ function createAuthApp(options = {}) {
     app.get('/api/health', (_req, res) => {
         res.json({
             ok: true,
-            service: 'tenacity-license-server',
+            service: 'hotclient-license-server',
             db: storage.getStorageMode(),
             timestamp: Date.now()
         });
+    });
+
+    app.post('/api/precheck', async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            if (!key || key.length < 6) {
+                return res.status(400).json({ ok: false, code: 'INVALID_FORMAT', message: 'Gecerli bir lisans anahtari gir.' });
+            }
+            const record = await storage.getLicense(key);
+            if (!record) {
+                return res.status(403).json({ ok: false, code: 'INVALID_KEY', message: 'Lisans anahtari bulunamadi.' });
+            }
+            const maint = await storage.getSetting('maintenance_mode', '0');
+            if (maint === '1') {
+                const tierLow = String(record.tier || '').toLowerCase();
+                if (tierLow !== 'admin' && tierLow !== 'staff' && tierLow !== 'owner') {
+                    const reason = await storage.getSetting('maintenance_reason', 'Bakim calismasi devam ediyor.');
+                    return res.status(503).json({ ok: false, code: 'MAINTENANCE', message: 'Bakim Modu: ' + reason });
+                }
+            }
+            if (record.banned) {
+                return res.status(403).json({ ok: false, code: 'BANNED', message: record.banReason || 'Bu anahtar banlanmistir.' });
+            }
+            if (record.frozen) {
+                return res.status(403).json({ ok: false, code: 'FROZEN', message: 'Bu lisans gecici olarak dondurulmustur.' });
+            }
+            if (record.expiresAt !== null && Date.now() > record.expiresAt) {
+                return res.status(403).json({ ok: false, code: 'EXPIRED', message: 'Lisans sureniz dolmustur.' });
+            }
+            return res.json({ ok: true, code: 'OK', tier: record.tier, discordId: record.discordId || '' });
+        } catch (err) {
+            return res.status(500).json({ ok: false, code: 'SERVER_ERROR', message: 'Sunucu hatasi.' });
+        }
     });
 
     app.post('/api/verify', async (req, res) => {
@@ -83,8 +117,8 @@ function createAuthApp(options = {}) {
             // 1) Hardware blacklist check before key lookup
             const hwidBan = await storage.getHwidBan(hwid);
             if (hwidBan) {
-                await storage.appendAuditLog('AUTH_BLACKLIST_BLOCK', 'client', key, `hwid=${hwid} ip=${ip}`);
-                notifyEvent({ type: 'BLACKLIST', key, hwid, ip, reason: hwidBan.reason });
+                await storage.appendAuditLog('AUTH_BLACKLIST_BLOCK', 'client', key, `hwid=${hwid.slice(0, 12)}`);
+                notifyEvent({ type: 'BLACKLIST', key, hwid, reason: hwidBan.reason });
                 return res.status(403).json({
                     ok: false,
                     code: 'HWID_BLACKLISTED',
@@ -94,7 +128,7 @@ function createAuthApp(options = {}) {
 
             const record = await storage.getLicense(key);
             if (!record) {
-                notifyEvent({ type: 'INVALID_KEY', key, hwid, ip });
+                notifyEvent({ type: 'INVALID_KEY', key, hwid });
                 return res.status(403).json({
                     ok: false,
                     code: 'INVALID_KEY',
@@ -117,7 +151,7 @@ function createAuthApp(options = {}) {
             }
 
             if (record.banned) {
-                notifyEvent({ type: 'BANNED_KEY', key: record.key, hwid, ip, reason: record.banReason });
+                notifyEvent({ type: 'BANNED_KEY', key: record.key, hwid, reason: record.banReason });
                 return res.status(403).json({
                     ok: false,
                     code: 'BANNED',
@@ -148,8 +182,8 @@ function createAuthApp(options = {}) {
                 record.firstUsedAt = now;
                 boundNow = true;
             } else if (record.hwid !== hwid) {
-                await storage.appendAuditLog('AUTH_HWID_MISMATCH', 'client', record.key, `expected=${record.hwid.slice(0, 12)} got=${hwid.slice(0, 12)} ip=${ip}`);
-                notifyEvent({ type: 'HWID_MISMATCH', key: record.key, hwid, expectedHwid: record.hwid, ip, discordId: record.discordId });
+                await storage.appendAuditLog('AUTH_HWID_MISMATCH', 'client', record.key, `expected=${record.hwid.slice(0, 12)} got=${hwid.slice(0, 12)}`);
+                notifyEvent({ type: 'HWID_MISMATCH', key: record.key, hwid, expectedHwid: record.hwid, discordId: record.discordId });
                 return res.status(403).json({
                     ok: false,
                     code: 'HWID_MISMATCH',
@@ -158,19 +192,26 @@ function createAuthApp(options = {}) {
             }
 
             record.lastSeenAt = now;
-            record.lastIp = ip;
+            record.lastIp = '';
             record.useCount = (record.useCount || 0) + 1;
             await storage.saveLicense(record);
+            await storage.clearSessionKick(record.key);
+            await storage.upsertHeartbeatSession({
+                key: record.key,
+                tier: record.tier,
+                discordId: record.discordId,
+                mcName: req.body && req.body.mcName,
+                clientVersion: req.body && req.body.clientVersion
+            });
 
             if (boundNow) {
-                await storage.appendAuditLog('AUTH_FIRST_BIND', 'client', record.key, `hwid=${hwid.slice(0, 12)} ip=${ip}`);
+                await storage.appendAuditLog('AUTH_FIRST_BIND', 'client', record.key, `hwid=${hwid.slice(0, 12)}`);
             }
             notifyEvent({
                 type: boundNow ? 'FIRST_BIND' : 'LOGIN_OK',
                 key: record.key,
                 tier: record.tier,
                 hwid,
-                ip,
                 discordId: record.discordId
             });
 
@@ -182,6 +223,7 @@ function createAuthApp(options = {}) {
                 hwid: record.hwid,
                 tier: record.tier,
                 expiresAt: record.expiresAt,
+                discordId: record.discordId || '',
                 nonce,
                 timestamp
             }, secret);
@@ -194,7 +236,7 @@ function createAuthApp(options = {}) {
                 hwid: record.hwid,
                 tier: record.tier,
                 expiresAt: record.expiresAt,
-                discordId: record.discordId,
+                discordId: record.discordId || '',
                 nonce,
                 timestamp,
                 sig
@@ -206,6 +248,91 @@ function createAuthApp(options = {}) {
                 code: 'SERVER_ERROR',
                 message: 'Sunucu dogrulama hatasi.'
             });
+        }
+    });
+
+    app.post('/api/heartbeat', async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            const hwid = storage.normalizeHwid(req.body && req.body.hwid);
+            const nonce = String((req.body && req.body.nonce) || '');
+            const mcName = String((req.body && req.body.mcName) || '');
+            const clientVersion = String((req.body && req.body.clientVersion) || '');
+
+            if (!key || !hwid) {
+                return res.status(400).json({ ok: false, code: 'INVALID_FORMAT', action: 'SHUTDOWN', message: 'Gecersiz oturum.' });
+            }
+
+            const record = await storage.getLicense(key);
+            if (!record || record.banned || record.frozen || (record.expiresAt !== null && Date.now() > record.expiresAt) || record.hwid !== hwid) {
+                return res.status(403).json({
+                    ok: false,
+                    code: record && record.banned ? 'BANNED' : 'REVOKED',
+                    action: 'SHUTDOWN',
+                    message: 'Lisans gecersiz veya iptal edildi.'
+                });
+            }
+
+            const maint = await storage.getSetting('maintenance_mode', '0');
+            if (maint === '1') {
+                const tierLow = String(record.tier || '').toLowerCase();
+                if (tierLow !== 'admin' && tierLow !== 'staff' && tierLow !== 'owner') {
+                    const reason = await storage.getSetting('maintenance_reason', 'Bakim calismasi devam ediyor.');
+                    return res.status(503).json({
+                        ok: false,
+                        code: 'MAINTENANCE',
+                        action: 'MAINTENANCE',
+                        message: 'Bakim Modu: ' + reason
+                    });
+                }
+            }
+
+            const sess = await storage.upsertHeartbeatSession({
+                key: record.key,
+                tier: record.tier,
+                discordId: record.discordId,
+                mcName,
+                clientVersion
+            });
+
+            if (sess && Number(sess.kick_requested)) {
+                await storage.clearSessionKick(record.key);
+                return res.status(403).json({
+                    ok: false,
+                    code: 'SESSION_KICKED',
+                    action: 'SHUTDOWN',
+                    message: sess.kick_reason || 'Oturum yonetici tarafindan kapatildi.'
+                });
+            }
+
+            const timestamp = Date.now();
+            const secret = getSecret();
+            const sig = signVerificationResponse({
+                ok: true,
+                key: record.key,
+                hwid: record.hwid,
+                tier: record.tier,
+                expiresAt: record.expiresAt,
+                discordId: record.discordId || '',
+                nonce,
+                timestamp
+            }, secret);
+
+            return res.json({
+                ok: true,
+                code: 'OK',
+                action: 'OK',
+                key: record.key,
+                hwid: record.hwid,
+                tier: record.tier,
+                expiresAt: record.expiresAt,
+                discordId: record.discordId || '',
+                nonce,
+                timestamp,
+                sig
+            });
+        } catch (err) {
+            return res.status(500).json({ ok: false, code: 'SERVER_ERROR', action: 'OK', message: 'Sunucu hatasi.' });
         }
     });
 

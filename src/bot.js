@@ -105,7 +105,6 @@ async function sendAuthLogEmbed(ev) {
             { name: 'HWID', value: ev.hwid ? `\`${ev.hwid.slice(0, 16)}...\`` : '-', inline: true }
         ];
         if (ev.discordId) fields.push({ name: 'Kullanici', value: `<@${ev.discordId}>`, inline: true });
-        if (ev.ip) fields.push({ name: 'IP', value: `\`${ev.ip}\``, inline: true });
 
         if (ev.type === 'FIRST_BIND') {
             color = 0x4ea1ff;
@@ -253,6 +252,14 @@ function buildCommands() {
             .setName('stats')
             .setDescription('Lisans + SQL + Kara liste istatistiklerini goster (Admin)'),
         new SlashCommandBuilder()
+            .setName('active')
+            .setDescription('Su anda aktif olan Hot Client oturumlarini goster (Admin)'),
+        new SlashCommandBuilder()
+            .setName('kick')
+            .setDescription('Aktif bir lisans oturumunu aninda sonlandir (Admin)')
+            .addStringOption((o) => o.setName('key').setDescription('Lisans anahtari').setRequired(true))
+            .addStringOption((o) => o.setName('sebep').setDescription('Kapatma sebebi').setRequired(false)),
+        new SlashCommandBuilder()
             .setName('redeem')
             .setDescription('Lisans anahtarini Discord hesabina bagla')
             .addStringOption((o) => o.setName('key').setDescription('Lisans anahtarin').setRequired(true)),
@@ -301,7 +308,7 @@ async function handleButtonOrModal(interaction) {
         if (interaction.customId === 'tenacity_panel_redeem') {
             const modal = new ModalBuilder()
                 .setCustomId('tenacity_modal_redeem')
-                .setTitle('Tenacity Lisans Bagla');
+                .setTitle('Hot Client Lisans Bagla');
             const input = new TextInputBuilder()
                 .setCustomId('license_key_input')
                 .setLabel('Lisans Anahtari (TEN-XXXX-XXXX-XXXX)')
@@ -314,6 +321,15 @@ async function handleButtonOrModal(interaction) {
         if (interaction.customId === 'tenacity_panel_mykey') {
             const msg = await buildMyKeysReply(interaction.user.id);
             return interaction.reply({ content: msg, ephemeral: true });
+        }
+        if (interaction.customId.startsWith('hot_kick_')) {
+            if (!hasAdminAccess(interaction)) {
+                return interaction.reply({ content: 'Bu buton icin yonetici yetkin yok.', ephemeral: true });
+            }
+            const targetKey = storage.normalizeKey(interaction.customId.slice('hot_kick_'.length));
+            await storage.requestSessionKick(targetKey, 'Yonetici oturumu sonlandirdi.');
+            await storage.appendAuditLog('KICK_SESSION', `${interaction.user.tag} (${interaction.user.id})`, targetKey, 'Button kick');
+            return interaction.reply({ content: `Oturum sonlandirma sinyali gonderildi: \`${targetKey}\``, ephemeral: true });
         }
     }
 
@@ -386,7 +402,7 @@ async function handleInteraction(interaction) {
                 await grantCustomerRoleIfConfigured(interaction.guild, targetUser.id);
                 try {
                     await targetUser.send(
-                        `**Tenacity Lisans Anahtarin**\n` +
+                        `**Hot Client Lisans Anahtarin**\n` +
                         createdKeys.map((k) => `\`${k}\``).join('\n') +
                         `\nTier: **${tier}** | Sure: **${durationStr}**`
                     );
@@ -631,7 +647,6 @@ async function handleInteraction(interaction) {
                     { name: 'Giris / Reset', value: `${rec.useCount || 0} / ${rec.hwidResets || 0}`, inline: true },
                     { name: 'HWID', value: rec.hwid ? `\`${rec.hwid}\`` : 'Kilitlenmemis', inline: false },
                     { name: 'Sahip', value: rec.discordId ? `<@${rec.discordId}>` : 'Atanmamis', inline: true },
-                    { name: 'Son IP', value: rec.lastIp ? `\`${rec.lastIp}\`` : '-', inline: true },
                     { name: 'Bitis / Kalan', value: formatExpiry(rec), inline: false }
                 )
                 .setTimestamp(rec.createdAt);
@@ -701,15 +716,15 @@ async function handleInteraction(interaction) {
                 await storage.setSetting('customer_role_id', role.id);
             }
             const panelEmbed = new EmbedBuilder()
-                .setColor(0x00d15b)
-                .setTitle('Tenacity Client - Lisans & HWID Paneli')
+                .setColor(0xff4d2d)
+                .setTitle('Hot Client - Lisans & HWID Paneli')
                 .setDescription(
                     'Asagidaki butonlarla lisans anahtarini Discord hesabina baglayabilir,\n' +
                     'kalan sureni ve HWID kilit durumunu aninda gorebilirsin.\n\n' +
                     '• **Key Aktif Et:** Satin aldigin keyi hesabina bagla\n' +
                     '• **Keylerim & Sure:** Aktif lisansini ve HWID bilgisini kontrol et'
                 )
-                .setFooter({ text: 'Tenacity Auth System' });
+                .setFooter({ text: 'Hot Client Auth System' });
 
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
@@ -749,8 +764,8 @@ async function handleInteraction(interaction) {
             const s = await storage.getStats();
             const maint = (await storage.getSetting('maintenance_mode', '0')) === '1' ? 'ACIK' : 'KAPALI';
             const embed = new EmbedBuilder()
-                .setColor(0x00d15b)
-                .setTitle('Tenacity Lisans & SQL Istatistikleri')
+                .setColor(0xff4d2d)
+                .setTitle('Hot Client Lisans & SQL Istatistikleri')
                 .addFields(
                     { name: 'Toplam Key', value: String(s.total), inline: true },
                     { name: 'Aktif', value: String(s.active), inline: true },
@@ -764,6 +779,48 @@ async function handleInteraction(interaction) {
                 )
                 .setFooter({ text: `DB: ${storage.getStorageMode().toUpperCase()} | Bakim: ${maint}` });
             return interaction.reply({ embeds: [embed], ephemeral: true });
+        }
+
+        case 'active': {
+            const sessions = await storage.listActiveSessions(90000);
+            if (!sessions.length) {
+                return interaction.reply({ content: 'Su anda aktif lisans oturumu yok.', ephemeral: true });
+            }
+            const top = sessions.slice(0, 10);
+            const lines = top.map((s) => {
+                const owner = s.discord_id ? `<@${s.discord_id}>` : '-';
+                const mcTxt = s.mc_name ? `\`${s.mc_name}\`` : '-';
+                const ts = Math.floor(Number(s.last_heartbeat) / 1000);
+                return `• \`${s.license_key}\` | **${s.tier || 'VIP'}** | ${owner} | MC: ${mcTxt} | <t:${ts}:R>`;
+            }).join('\n');
+
+            const embed = new EmbedBuilder()
+                .setColor(0xff4d2d)
+                .setTitle(`Aktif Hot Client Oturumlari (${sessions.length})`)
+                .setDescription(lines);
+
+            const rows = [];
+            let curRow = new ActionRowBuilder();
+            for (const s of top.slice(0, 5)) {
+                curRow.addComponents(
+                    new ButtonBuilder()
+                        .setCustomId(`hot_kick_${s.license_key}`)
+                        .setLabel(`Kapat: ${s.license_key.slice(0, 12)}`)
+                        .setStyle(ButtonStyle.Danger)
+                );
+            }
+            if (curRow.components.length) rows.push(curRow);
+            return interaction.reply({ embeds: [embed], components: rows, ephemeral: true });
+        }
+
+        case 'kick': {
+            const key = storage.normalizeKey(interaction.options.getString('key', true));
+            const reason = (interaction.options.getString('sebep') || 'Yonetici tarafindan kapatildi.').trim();
+            const rec = await storage.getLicense(key);
+            if (!rec) return interaction.reply({ content: `Key bulunamadi: \`${key}\``, ephemeral: true });
+            await storage.requestSessionKick(key, reason);
+            await storage.appendAuditLog('KICK_SESSION', actor, key, reason);
+            return interaction.reply({ content: `Oturum kapatma komutu kuyruga alindi: \`${key}\` (${reason})`, ephemeral: true });
         }
 
         case 'redeem': {

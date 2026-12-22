@@ -76,6 +76,16 @@ const SCHEMA_STATEMENTS = [
     `CREATE TABLE IF NOT EXISTS settings (
         k TEXT PRIMARY KEY,
         v TEXT DEFAULT ''
+    );`,
+    `CREATE TABLE IF NOT EXISTS active_sessions (
+        license_key TEXT PRIMARY KEY,
+        tier TEXT DEFAULT 'VIP',
+        discord_id TEXT,
+        mc_name TEXT DEFAULT '',
+        client_version TEXT DEFAULT '',
+        last_heartbeat BIGINT NOT NULL,
+        kick_requested INTEGER NOT NULL DEFAULT 0,
+        kick_reason TEXT DEFAULT ''
     );`
 ];
 
@@ -116,6 +126,16 @@ const PG_SCHEMA_STATEMENTS = [
     `CREATE TABLE IF NOT EXISTS settings (
         k TEXT PRIMARY KEY,
         v TEXT DEFAULT ''
+    );`,
+    `CREATE TABLE IF NOT EXISTS active_sessions (
+        license_key TEXT PRIMARY KEY,
+        tier TEXT DEFAULT 'VIP',
+        discord_id TEXT,
+        mc_name TEXT DEFAULT '',
+        client_version TEXT DEFAULT '',
+        last_heartbeat BIGINT NOT NULL,
+        kick_requested BOOLEAN NOT NULL DEFAULT FALSE,
+        kick_reason TEXT DEFAULT ''
     );`
 ];
 
@@ -428,6 +448,83 @@ async function setSetting(k, v) {
     await flushSqlite();
 }
 
+async function upsertHeartbeatSession({ key, tier, discordId, mcName, clientVersion }) {
+    const k = normalizeKey(key);
+    const now = Date.now();
+    const cleanMc = String(mcName || '').replace(/[^a-zA-Z0-9_]/g, '').slice(0, 16);
+    if (pgPool) {
+        await pgPool.query(`
+            INSERT INTO active_sessions (license_key, tier, discord_id, mc_name, client_version, last_heartbeat, kick_requested, kick_reason)
+            VALUES ($1, $2, $3, $4, $5, $6, FALSE, '')
+            ON CONFLICT (license_key) DO UPDATE SET
+                tier = EXCLUDED.tier,
+                discord_id = EXCLUDED.discord_id,
+                mc_name = CASE WHEN EXCLUDED.mc_name <> '' THEN EXCLUDED.mc_name ELSE active_sessions.mc_name END,
+                client_version = EXCLUDED.client_version,
+                last_heartbeat = EXCLUDED.last_heartbeat
+        `, [k, tier || 'VIP', discordId || null, cleanMc, String(clientVersion || ''), now]);
+        const res = await pgPool.query('SELECT * FROM active_sessions WHERE license_key = $1 LIMIT 1', [k]);
+        return res.rows[0] || null;
+    }
+    const prev = sqliteGet('SELECT * FROM active_sessions WHERE license_key = ? LIMIT 1', [k]);
+    const finalMc = cleanMc || (prev ? String(prev.mc_name || '') : '');
+    const kickReq = prev ? Number(prev.kick_requested || 0) : 0;
+    const kickReason = prev ? String(prev.kick_reason || '') : '';
+    sqliteDb.run(`
+        INSERT INTO active_sessions (license_key, tier, discord_id, mc_name, client_version, last_heartbeat, kick_requested, kick_reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(license_key) DO UPDATE SET
+            tier = excluded.tier,
+            discord_id = excluded.discord_id,
+            mc_name = excluded.mc_name,
+            client_version = excluded.client_version,
+            last_heartbeat = excluded.last_heartbeat
+    `, [k, tier || 'VIP', discordId || null, finalMc, String(clientVersion || ''), now, kickReq, kickReason]);
+    await flushSqlite();
+    return sqliteGet('SELECT * FROM active_sessions WHERE license_key = ? LIMIT 1', [k]);
+}
+
+async function requestSessionKick(key, reason) {
+    const k = normalizeKey(key);
+    const msg = String(reason || 'Oturum yonetici tarafindan sonlandirildi.').slice(0, 120);
+    if (pgPool) {
+        await pgPool.query(`
+            INSERT INTO active_sessions (license_key, last_heartbeat, kick_requested, kick_reason)
+            VALUES ($1, $2, TRUE, $3)
+            ON CONFLICT (license_key) DO UPDATE SET kick_requested = TRUE, kick_reason = EXCLUDED.kick_reason
+        `, [k, Date.now(), msg]);
+        return;
+    }
+    sqliteDb.run(`
+        INSERT INTO active_sessions (license_key, last_heartbeat, kick_requested, kick_reason)
+        VALUES (?, ?, 1, ?)
+        ON CONFLICT(license_key) DO UPDATE SET kick_requested = 1, kick_reason = excluded.kick_reason
+    `, [k, Date.now(), msg]);
+    await flushSqlite();
+}
+
+async function clearSessionKick(key) {
+    const k = normalizeKey(key);
+    if (pgPool) {
+        await pgPool.query("UPDATE active_sessions SET kick_requested = FALSE, kick_reason = '' WHERE license_key = $1", [k]);
+        return;
+    }
+    sqliteDb.run("UPDATE active_sessions SET kick_requested = 0, kick_reason = '' WHERE license_key = ?", [k]);
+    await flushSqlite();
+}
+
+async function listActiveSessions(maxAgeMs = 90000) {
+    const cutoff = Date.now() - maxAgeMs;
+    if (pgPool) {
+        const res = await pgPool.query(
+            'SELECT * FROM active_sessions WHERE last_heartbeat >= $1 ORDER BY last_heartbeat DESC',
+            [cutoff]
+        );
+        return res.rows;
+    }
+    return sqliteAll('SELECT * FROM active_sessions WHERE last_heartbeat >= ? ORDER BY last_heartbeat DESC', [cutoff]);
+}
+
 async function getStats() {
     const list = await listAllLicenses();
     const now = Date.now();
@@ -485,5 +582,9 @@ module.exports = {
     getRecentAuditLogs,
     getSetting,
     setSetting,
+    upsertHeartbeatSession,
+    requestSessionKick,
+    clearSessionKick,
+    listActiveSessions,
     getStats
 };
