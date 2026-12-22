@@ -253,7 +253,7 @@ function buildCommands() {
             .setDescription('Lisans + SQL + Kara liste istatistiklerini goster (Admin)'),
         new SlashCommandBuilder()
             .setName('active')
-            .setDescription('Su anda aktif olan Hot Client oturumlarini goster (Admin)'),
+            .setDescription('Su anda aktif olan Polar Client oturumlarini goster (Admin)'),
         new SlashCommandBuilder()
             .setName('kick')
             .setDescription('Aktif bir lisans oturumunu aninda sonlandir (Admin)')
@@ -308,7 +308,7 @@ async function handleButtonOrModal(interaction) {
         if (interaction.customId === 'tenacity_panel_redeem') {
             const modal = new ModalBuilder()
                 .setCustomId('tenacity_modal_redeem')
-                .setTitle('Hot Client Lisans Bagla');
+                .setTitle('Polar Client Lisans Bagla');
             const input = new TextInputBuilder()
                 .setCustomId('license_key_input')
                 .setLabel('Lisans Anahtari (TEN-XXXX-XXXX-XXXX)')
@@ -402,7 +402,7 @@ async function handleInteraction(interaction) {
                 await grantCustomerRoleIfConfigured(interaction.guild, targetUser.id);
                 try {
                     await targetUser.send(
-                        `**Hot Client Lisans Anahtarin**\n` +
+                        `**Polar Client Lisans Anahtarin**\n` +
                         createdKeys.map((k) => `\`${k}\``).join('\n') +
                         `\nTier: **${tier}** | Sure: **${durationStr}**`
                     );
@@ -717,14 +717,14 @@ async function handleInteraction(interaction) {
             }
             const panelEmbed = new EmbedBuilder()
                 .setColor(0xff4d2d)
-                .setTitle('Hot Client - Lisans & HWID Paneli')
+                .setTitle('Polar Client - Lisans & HWID Paneli')
                 .setDescription(
                     'Asagidaki butonlarla lisans anahtarini Discord hesabina baglayabilir,\n' +
                     'kalan sureni ve HWID kilit durumunu aninda gorebilirsin.\n\n' +
                     '• **Key Aktif Et:** Satin aldigin keyi hesabina bagla\n' +
                     '• **Keylerim & Sure:** Aktif lisansini ve HWID bilgisini kontrol et'
                 )
-                .setFooter({ text: 'Hot Client Auth System' });
+                .setFooter({ text: 'Polar Client Auth System' });
 
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
@@ -765,7 +765,7 @@ async function handleInteraction(interaction) {
             const maint = (await storage.getSetting('maintenance_mode', '0')) === '1' ? 'ACIK' : 'KAPALI';
             const embed = new EmbedBuilder()
                 .setColor(0xff4d2d)
-                .setTitle('Hot Client Lisans & SQL Istatistikleri')
+                .setTitle('Polar Client Lisans & SQL Istatistikleri')
                 .addFields(
                     { name: 'Toplam Key', value: String(s.total), inline: true },
                     { name: 'Aktif', value: String(s.active), inline: true },
@@ -796,7 +796,7 @@ async function handleInteraction(interaction) {
 
             const embed = new EmbedBuilder()
                 .setColor(0xff4d2d)
-                .setTitle(`Aktif Hot Client Oturumlari (${sessions.length})`)
+                .setTitle(`Aktif Polar Client Oturumlari (${sessions.length})`)
                 .setDescription(lines);
 
             const rows = [];
