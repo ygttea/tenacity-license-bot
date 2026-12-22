@@ -398,6 +398,15 @@ async function countBlacklistedHwids() {
     return row ? Number(row.cnt) : 0;
 }
 
+async function listHwidBans(limit = 50) {
+    const lim = Math.max(1, Math.min(200, Number(limit) || 50));
+    if (pgPool) {
+        const res = await pgPool.query('SELECT * FROM hwid_blacklist ORDER BY created_at DESC LIMIT $1', [lim]);
+        return res.rows;
+    }
+    return sqliteAll('SELECT * FROM hwid_blacklist ORDER BY created_at DESC LIMIT ?', [lim]);
+}
+
 async function appendAuditLog(action, actor, target, details) {
     const now = Date.now();
     if (pgPool) {
@@ -578,6 +587,7 @@ module.exports = {
     banHwid,
     unbanHwid,
     getHwidBan,
+    listHwidBans,
     appendAuditLog,
     getRecentAuditLogs,
     getSetting,

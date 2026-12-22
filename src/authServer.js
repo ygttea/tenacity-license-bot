@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const { Readable } = require('stream');
 const express = require('express');
 const storage = require('./storage');
+const { getAdminPanelHtml } = require('./adminPanel');
 
 function signDownloadTicket(key, discordId, expMs, secret) {
     const k = storage.normalizeKey(key);
@@ -489,6 +490,362 @@ function createAuthApp(options = {}) {
             });
         } catch (err) {
             return res.status(500).json({ ok: false, code: 'SERVER_ERROR', action: 'OK', message: 'Sunucu hatasi.' });
+        }
+    });
+
+    // ==================== ADMIN WEB PANEL ====================
+    const adminFallbackSecret = crypto.randomBytes(32).toString('hex');
+    const getAdminCookieSecret = () => getSecret() || adminFallbackSecret;
+    const adminFailMap = new Map();
+
+    const signAdminSession = (actor, expMs) => {
+        const cleanActor = String(actor || 'ADMIN').replace(/\|/g, '_');
+        const data = `ADMIN|${cleanActor}|${expMs}`;
+        const sig = crypto.createHmac('sha256', getAdminCookieSecret()).update(data, 'utf8').digest('hex');
+        return Buffer.from(`${data}|${sig}`, 'utf8').toString('base64url');
+    };
+
+    const verifyAdminSession = (token) => {
+        if (!token || typeof token !== 'string') return null;
+        try {
+            const raw = Buffer.from(token, 'base64url').toString('utf8');
+            const parts = raw.split('|');
+            if (parts.length !== 4 || parts[0] !== 'ADMIN') return null;
+            const actor = parts[1];
+            const expMs = Number(parts[2]);
+            const gotSig = parts[3];
+            if (!Number.isFinite(expMs) || Date.now() > expMs) return null;
+            const expectedSig = crypto.createHmac('sha256', getAdminCookieSecret())
+                .update(`ADMIN|${actor}|${expMs}`, 'utf8')
+                .digest('hex');
+            if (gotSig.length !== expectedSig.length) return null;
+            if (!crypto.timingSafeEqual(Buffer.from(gotSig, 'utf8'), Buffer.from(expectedSig, 'utf8'))) return null;
+            return { actor, expMs };
+        } catch (_e) {
+            return null;
+        }
+    };
+
+    const readCookie = (req, name) => {
+        const header = req.headers && req.headers.cookie;
+        if (!header) return '';
+        for (const seg of String(header).split(';')) {
+            const idx = seg.indexOf('=');
+            if (idx <= 0) continue;
+            if (seg.slice(0, idx).trim() === name) {
+                return decodeURIComponent(seg.slice(idx + 1).trim());
+            }
+        }
+        return '';
+    };
+
+    const requireAdmin = (req, res, next) => {
+        const sess = verifyAdminSession(readCookie(req, 'polar_admin_sess'));
+        if (!sess) {
+            return res.status(401).json({ ok: false, code: 'UNAUTHORIZED', message: 'Admin oturumu gerekli.' });
+        }
+        req.adminActor = sess.actor;
+        return next();
+    };
+
+    const parseDurationMs = (input) => {
+        const raw = String(input || '').trim().toLowerCase();
+        if (!raw || raw === 'lifetime' || raw === 'perm' || raw === 'forever' || raw === 'sinirsiz') {
+            return null;
+        }
+        const m = /^(\d+)\s*([mhdwy])$/.exec(raw);
+        if (!m) return undefined;
+        const val = parseInt(m[1], 10);
+        if (val <= 0) return undefined;
+        const mult = { m: 60000, h: 3600000, d: 86400000, w: 604800000, y: 31536000000 }[m[2]];
+        return val * mult;
+    };
+
+    const generateKey = (prefix = 'POLAR') => {
+        const cleanPrefix = String(prefix || 'POLAR').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 10) || 'POLAR';
+        const seg = () => crypto.randomBytes(2).toString('hex').toUpperCase();
+        return `${cleanPrefix}-${seg()}-${seg()}-${seg()}`;
+    };
+
+    app.get('/admin', (_req, res) => {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(getAdminPanelHtml());
+    });
+
+    app.post('/api/admin/login', async (req, res) => {
+        try {
+            const ip = getClientIp(req) || 'unknown';
+            const now = Date.now();
+            const failRec = adminFailMap.get(ip);
+            if (failRec && failRec.until > now && failRec.count >= 8) {
+                return res.status(429).json({ ok: false, message: 'Cok fazla hatali deneme. Biraz bekleyin.' });
+            }
+
+            const secretInput = String((req.body && req.body.secret) || '').trim();
+            if (!secretInput) {
+                return res.status(400).json({ ok: false, message: 'Admin key veya token girin.' });
+            }
+
+            let actor = null;
+            const masterToken = (process.env.ADMIN_PANEL_TOKEN || process.env.RESPONSE_SIGNING_SECRET || '').trim();
+            if (masterToken && secretInput.length === masterToken.length
+                && crypto.timingSafeEqual(Buffer.from(secretInput, 'utf8'), Buffer.from(masterToken, 'utf8'))) {
+                actor = 'MASTER_ADMIN';
+            } else {
+                const record = await storage.getLicense(secretInput);
+                const tierLow = record ? String(record.tier || '').toLowerCase() : '';
+                if (record && !record.banned && !record.frozen
+                    && (record.expiresAt === null || now <= record.expiresAt)
+                    && (tierLow === 'admin' || tierLow === 'staff' || tierLow === 'owner')) {
+                    actor = record.key;
+                }
+            }
+
+            if (!actor) {
+                const nextCount = (failRec && failRec.until > now ? failRec.count : 0) + 1;
+                adminFailMap.set(ip, { count: nextCount, until: now + 5 * 60 * 1000 });
+                return res.status(403).json({ ok: false, message: 'Gecersiz admin anahtari veya token.' });
+            }
+
+            adminFailMap.delete(ip);
+            const expMs = now + 12 * 3600 * 1000;
+            const token = signAdminSession(actor, expMs);
+            res.setHeader('Set-Cookie', `polar_admin_sess=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`);
+            await storage.appendAuditLog('ADMIN_PANEL_LOGIN', actor, 'panel', 'Web panel girisi');
+            return res.json({ ok: true, actor });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Giris sirasinda sunucu hatasi.' });
+        }
+    });
+
+    app.post('/api/admin/logout', (_req, res) => {
+        res.setHeader('Set-Cookie', 'polar_admin_sess=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+        return res.json({ ok: true });
+    });
+
+    app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
+        try {
+            const [stats, rawLicenses, sessions, blacklist, logs, maint, maintReason] = await Promise.all([
+                storage.getStats(),
+                storage.listAllLicenses(),
+                storage.listActiveSessions(90000),
+                storage.listHwidBans(50),
+                storage.getRecentAuditLogs(30),
+                storage.getSetting('maintenance_mode', '0'),
+                storage.getSetting('maintenance_reason', '')
+            ]);
+            const licenses = rawLicenses.map((r) => ({
+                key: r.key,
+                tier: r.tier,
+                hwid: r.hwid,
+                discordId: r.discordId,
+                createdBy: r.createdBy,
+                note: r.note,
+                createdAt: r.createdAt,
+                expiresAt: r.expiresAt,
+                firstUsedAt: r.firstUsedAt,
+                lastSeenAt: r.lastSeenAt,
+                useCount: r.useCount,
+                hwidResets: r.hwidResets,
+                banned: r.banned,
+                banReason: r.banReason,
+                frozen: r.frozen,
+                frozenRemainingMs: r.frozenRemainingMs
+            }));
+            return res.json({
+                ok: true,
+                storageMode: storage.getStorageMode(),
+                maintenance: maint === '1',
+                maintenanceReason: maintReason || '',
+                stats,
+                licenses,
+                sessions,
+                blacklist,
+                logs
+            });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Veriler yuklenemedi.' });
+        }
+    });
+
+    app.post('/api/admin/license/create', requireAdmin, async (req, res) => {
+        try {
+            const tier = String((req.body && req.body.tier) || 'USER').trim().toUpperCase().slice(0, 16) || 'USER';
+            const durMs = parseDurationMs(req.body && req.body.duration);
+            if (durMs === undefined) {
+                return res.status(400).json({ ok: false, message: 'Gecersiz sure formati (orn: 7d, 30d, lifetime).' });
+            }
+            const prefix = req.body && req.body.prefix;
+            const discordId = String((req.body && req.body.discordId) || '').replace(/\D/g, '') || null;
+            const note = String((req.body && req.body.note) || '').slice(0, 120);
+            const now = Date.now();
+            const key = generateKey(prefix);
+            const license = await storage.saveLicense({
+                key,
+                tier,
+                discordId,
+                createdBy: req.adminActor,
+                note,
+                createdAt: now,
+                expiresAt: durMs === null ? null : now + durMs
+            });
+            await storage.appendAuditLog('PANEL_KEY_CREATE', req.adminActor, key, `tier=${tier}`);
+            return res.json({ ok: true, license });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Key olusturulamadi.' });
+        }
+    });
+
+    app.post('/api/admin/license/add-time', requireAdmin, async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            const durMs = parseDurationMs(req.body && req.body.duration);
+            if (!key || durMs === undefined) {
+                return res.status(400).json({ ok: false, message: 'Gecersiz key veya sure formati.' });
+            }
+            const record = await storage.getLicense(key);
+            if (!record) return res.status(404).json({ ok: false, message: 'Key bulunamadi.' });
+
+            if (durMs === null) {
+                record.expiresAt = null;
+                record.frozenRemainingMs = null;
+            } else if (record.frozen) {
+                if (record.frozenRemainingMs !== null) {
+                    record.frozenRemainingMs = (record.frozenRemainingMs || 0) + durMs;
+                }
+            } else {
+                const base = Math.max(Date.now(), record.expiresAt || Date.now());
+                record.expiresAt = base + durMs;
+            }
+            await storage.saveLicense(record);
+            await storage.appendAuditLog('PANEL_KEY_ADD_TIME', req.adminActor, key, String(req.body.duration));
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Sure eklenemedi.' });
+        }
+    });
+
+    app.post('/api/admin/license/reset-hwid', requireAdmin, async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            const record = await storage.getLicense(key);
+            if (!record) return res.status(404).json({ ok: false, message: 'Key bulunamadi.' });
+            record.hwid = null;
+            record.hwidResets = (record.hwidResets || 0) + 1;
+            await storage.saveLicense(record);
+            await storage.appendAuditLog('PANEL_RESET_HWID', req.adminActor, key, '');
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'HWID sifirlanamadi.' });
+        }
+    });
+
+    app.post('/api/admin/license/freeze', requireAdmin, async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            const frozen = Boolean(req.body && req.body.frozen);
+            const record = await storage.getLicense(key);
+            if (!record) return res.status(404).json({ ok: false, message: 'Key bulunamadi.' });
+
+            const now = Date.now();
+            if (frozen && !record.frozen) {
+                record.frozen = true;
+                record.frozenRemainingMs = record.expiresAt === null ? null : Math.max(0, record.expiresAt - now);
+            } else if (!frozen && record.frozen) {
+                record.frozen = false;
+                if (record.frozenRemainingMs !== null && record.frozenRemainingMs !== undefined) {
+                    record.expiresAt = now + record.frozenRemainingMs;
+                }
+                record.frozenRemainingMs = null;
+            }
+            await storage.saveLicense(record);
+            await storage.appendAuditLog(frozen ? 'PANEL_FREEZE' : 'PANEL_UNFREEZE', req.adminActor, key, '');
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Islem basarisiz.' });
+        }
+    });
+
+    app.post('/api/admin/license/ban', requireAdmin, async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            const banned = Boolean(req.body && req.body.banned);
+            const reason = String((req.body && req.body.reason) || '').slice(0, 120);
+            const record = await storage.getLicense(key);
+            if (!record) return res.status(404).json({ ok: false, message: 'Key bulunamadi.' });
+            record.banned = banned;
+            record.banReason = banned ? reason : '';
+            await storage.saveLicense(record);
+            await storage.appendAuditLog(banned ? 'PANEL_BAN' : 'PANEL_UNBAN', req.adminActor, key, reason);
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Ban islemi basarisiz.' });
+        }
+    });
+
+    app.post('/api/admin/license/delete', requireAdmin, async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            const removed = await storage.deleteLicense(key);
+            if (!removed) return res.status(404).json({ ok: false, message: 'Key bulunamadi.' });
+            await storage.appendAuditLog('PANEL_DELETE', req.adminActor, key, '');
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Silme basarisiz.' });
+        }
+    });
+
+    app.post('/api/admin/sessions/kick', requireAdmin, async (req, res) => {
+        try {
+            const key = storage.normalizeKey(req.body && req.body.key);
+            const reason = String((req.body && req.body.reason) || 'Yonetici tarafindan sonlandirildi.').slice(0, 120);
+            if (!key) return res.status(400).json({ ok: false, message: 'Key gerekli.' });
+            await storage.requestSessionKick(key, reason);
+            await storage.appendAuditLog('PANEL_KICK', req.adminActor, key, reason);
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Kick basarisiz.' });
+        }
+    });
+
+    app.post('/api/admin/maintenance', requireAdmin, async (req, res) => {
+        try {
+            const enabled = Boolean(req.body && req.body.enabled);
+            const reason = String((req.body && req.body.reason) || 'Bakim calismasi devam ediyor.').slice(0, 160);
+            await storage.setSetting('maintenance_mode', enabled ? '1' : '0');
+            await storage.setSetting('maintenance_reason', reason);
+            await storage.appendAuditLog('PANEL_MAINTENANCE', req.adminActor, enabled ? 'ON' : 'OFF', reason);
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'Bakim ayari guncellenemedi.' });
+        }
+    });
+
+    app.post('/api/admin/hwid/ban', requireAdmin, async (req, res) => {
+        try {
+            const hwid = storage.normalizeHwid(req.body && req.body.hwid);
+            const reason = String((req.body && req.body.reason) || 'Kara liste').slice(0, 120);
+            if (!hwid || !/^[0-9A-F]{16,128}$/.test(hwid)) {
+                return res.status(400).json({ ok: false, message: 'Gecersiz HEX HWID.' });
+            }
+            await storage.banHwid(hwid, reason, req.adminActor);
+            await storage.appendAuditLog('PANEL_HWID_BAN', req.adminActor, hwid.slice(0, 16), reason);
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'HWID banlanamadi.' });
+        }
+    });
+
+    app.post('/api/admin/hwid/unban', requireAdmin, async (req, res) => {
+        try {
+            const hwid = storage.normalizeHwid(req.body && req.body.hwid);
+            const removed = await storage.unbanHwid(hwid);
+            if (!removed) return res.status(404).json({ ok: false, message: 'HWID kara listede yok.' });
+            await storage.appendAuditLog('PANEL_HWID_UNBAN', req.adminActor, hwid.slice(0, 16), '');
+            return res.json({ ok: true });
+        } catch (err) {
+            return res.status(500).json({ ok: false, message: 'HWID ban kaldirilamadi.' });
         }
     });
 
