@@ -56,6 +56,50 @@ function createAuthApp(options = {}) {
         ? options.secret
         : (process.env.RESPONSE_SIGNING_SECRET || '').trim());
 
+    let cachedAssetUrl = '';
+    let cachedAssetAt = 0;
+
+    const resolveLatestReleaseAsset = async (assetApiUrl, ghToken) => {
+        const match = assetApiUrl.match(/https:\/\/api\.github\.com\/repos\/([^/]+)\/([^/]+)\//i);
+        const owner = match ? match[1] : 'ygttea';
+        const repo = match ? match[2] : 'hotclient-vault';
+        const tag = (process.env.PAYLOAD_RELEASE_TAG || 'vault-v5.1').trim();
+        const relUrl = `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`;
+        const relResp = await fetch(relUrl, {
+            headers: {
+                'Authorization': `token ${ghToken}`,
+                'Accept': 'application/vnd.github+json',
+                'User-Agent': 'hotclient-license-server'
+            }
+        });
+        if (!relResp.ok) return '';
+        const relJson = await relResp.json();
+        const assets = Array.isArray(relJson.assets) ? relJson.assets : [];
+        const target = assets.find((a) => a && a.name === 'HotClient-payload.zip') || assets[0];
+        return target && target.url ? String(target.url) : '';
+    };
+
+    const fetchGithubAssetStream = async (url, ghToken) => {
+        const first = await fetch(url, {
+            redirect: 'manual',
+            headers: {
+                'Authorization': `token ${ghToken}`,
+                'Accept': 'application/octet-stream',
+                'User-Agent': 'hotclient-license-server'
+            }
+        });
+        if (first.status >= 300 && first.status < 400) {
+            const loc = first.headers.get('location');
+            if (!loc) return first;
+            return fetch(loc, {
+                headers: {
+                    'User-Agent': 'hotclient-license-server'
+                }
+            });
+        }
+        return first;
+    };
+
     const notifyEvent = (ev) => {
         if (typeof options.onAuthEvent === 'function') {
             Promise.resolve(options.onAuthEvent(ev)).catch(() => {});
@@ -154,20 +198,28 @@ function createAuthApp(options = {}) {
                 return res.status(403).json({ ok: false, code: 'INVALID_TICKET', message: 'Indirme bileti gecersiz veya suresi doldu.' });
             }
 
-            const assetApiUrl = (process.env.PAYLOAD_ASSET_API_URL || '').trim();
+            const envAssetUrl = (process.env.PAYLOAD_ASSET_API_URL || '').trim();
             const ghToken = (process.env.GITHUB_PAYLOAD_TOKEN || '').trim();
-            if (!assetApiUrl || !ghToken) {
+            if (!envAssetUrl || !ghToken) {
                 return res.status(503).json({ ok: false, code: 'NO_PAYLOAD_CONFIG', message: 'Sunucu paket ayari eksik.' });
             }
 
-            const ghResp = await fetch(assetApiUrl, {
-                headers: {
-                    'Authorization': `token ${ghToken}`,
-                    'Accept': 'application/octet-stream',
-                    'User-Agent': 'hotclient-license-server'
+            let targetUrl = (cachedAssetUrl && (Date.now() - cachedAssetAt) < 120000) ? cachedAssetUrl : envAssetUrl;
+            let ghResp = await fetchGithubAssetStream(targetUrl, ghToken);
+            if (!ghResp.ok) {
+                const resolved = await resolveLatestReleaseAsset(envAssetUrl, ghToken);
+                if (resolved && resolved !== targetUrl) {
+                    cachedAssetUrl = resolved;
+                    cachedAssetAt = Date.now();
+                    ghResp = await fetchGithubAssetStream(resolved, ghToken);
                 }
-            });
+            } else if (!cachedAssetUrl) {
+                cachedAssetUrl = targetUrl;
+                cachedAssetAt = Date.now();
+            }
+
             if (!ghResp.ok || !ghResp.body) {
+                console.error(`[AuthServer] /api/payload upstream status=${ghResp.status} url=${targetUrl}`);
                 return res.status(502).json({ ok: false, code: 'UPSTREAM_ERROR', message: 'Paket cekilemedi.' });
             }
 
@@ -177,7 +229,15 @@ function createAuthApp(options = {}) {
             const clen = ghResp.headers.get('content-length');
             if (clen) res.setHeader('Content-Length', clen);
 
-            Readable.fromWeb(ghResp.body).pipe(res);
+            const stream = Readable.fromWeb(ghResp.body);
+            stream.on('error', (streamErr) => {
+                console.error('[AuthServer] /api/payload stream hata:', streamErr);
+                if (!res.destroyed) res.destroy(streamErr);
+            });
+            req.on('close', () => {
+                if (!stream.destroyed) stream.destroy();
+            });
+            stream.pipe(res);
         } catch (err) {
             console.error('[AuthServer] /api/payload hata:', err);
             if (!res.headersSent) {
